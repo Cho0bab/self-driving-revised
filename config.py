@@ -1,0 +1,89 @@
+"""자율주행 차량에서 조정할 수 있는 모든 설정값."""
+
+# 하드웨어 연결 설정
+ARDUINO_PORT = "COM11"
+BAUD_RATE = 9600
+CAMERA_PORT = 2
+STEER_CENTER = 157
+
+# 카메라 설정
+LOCK_CAMERA_EXPOSURE = True
+CAMERA_EXPOSURE = -6
+CAMERA_WB_TEMPERATURE = 4500
+FRAME_STOP_FRAMES = 30
+
+# 차선 영상 처리 설정
+ROI_TOP = 220
+ROI_BOTTOM = 480
+WHITE_THRESHOLD = 200
+REFERENCE_WIDTH = 640.0
+
+# 이전 주행 코드에서 측정한 가까운 구간과 먼 구간의 차선 위치
+LANE_BANDS = (
+    {
+        "name": "NEAR",
+        "y": (0.70, 0.96),
+        "right_range": (250, 639),
+        "left": 390.0,
+        "right": 520.0,
+        "width": 130.0,
+        "width_range": (80, 190),
+        "target": 500.0,
+    },
+    {
+        "name": "FAR",
+        "y": (0.28, 0.52),
+        "right_range": (250, 620),
+        "left": 505.0,
+        "right": 535.0,
+        "width": 30.0,
+        "width_range": (15, 70),
+    },
+)
+
+# 차선 추적 및 조향 설정
+MAX_X_JUMP = 160.0
+POSITION_FILTER = 0.80
+ERROR_FILTER = 0.76
+WIDTH_LEARN_RATE = 0.03
+MEMORY_FRAMES = 12
+LOST_STOP_FRAMES = 45
+
+RIGHT_SAFE_X = 610.0
+RIGHT_GUARD_GAIN = 0.85
+RIGHT_GUARD_MAX = 55.0
+HEADING_GAIN = 0.16
+RIGHT_CURVE_MARGIN_START = 10.0
+RIGHT_CURVE_MARGIN_GAIN = 0.55
+RIGHT_CURVE_MARGIN_MAX = 35.0
+
+STEER_RIGHT = 100
+STEER_LEFT = 210
+STEER_KP = 0.24
+STEER_DEADBAND = 7.0
+MAX_STEER_STEP = 3
+
+BASE_SPEED = 140
+CURVE_SPEED = 100
+RETURN_SPEED = 90
+
+# 신호등 인식 설정
+TRAFFIC_LIGHT_ENABLED = True
+TRAFFIC_LIGHT_INTERVAL = 1
+TRAFFIC_ROI_RATIO = 0.60
+TRAFFIC_S_MIN = 100
+TRAFFIC_BRIGHT_RATIO = 0.75
+TRAFFIC_V_FLOOR = 60
+TRAFFIC_MIN_AREA_RATIO = 0.0005
+TRAFFIC_CIRCULARITY = 0.75
+TRAFFIC_FILL_RATIO = 0.65
+TRAFFIC_SOLIDITY = 0.50
+
+TRAFFIC_VOTE_WINDOW = 5
+TRAFFIC_VOTE_COUNT = 3
+RED_LATCH_UNTIL_GREEN = True
+
+# 화면 표시 및 로그 출력 설정
+WINDOW_NAME = "Autonomous Car"
+SHOW_DEBUG = True
+PRINT_INTERVAL = 10
