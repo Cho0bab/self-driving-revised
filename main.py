@@ -68,7 +68,8 @@ def draw_status(frame, lane_result, traffic_result, command, fps):
             f"N:{lane_result['near_source']} "
             f"F:{lane_result['far_source']} "
             f"ERR:{lane_result['center_error']:.0f} "
-            f"DIR:{lane_result['heading_error']:.0f}"
+            f"DIR:{lane_result['heading_error']:.0f} "
+            f"CONF:{lane_result.get('confidence', 0.0):.2f}"
         ),
         (8, 30),
         cv2.FONT_HERSHEY_SIMPLEX,
@@ -119,6 +120,11 @@ def main():
             frame = hardware.read_frame()
             if frame is None:
                 frame_lost_count += 1
+                if frame_lost_count == cfg.FRAME_STOP_FRAMES:
+                    # 실제 서보가 중앙으로 복귀한 상태와 내부 제어 기억을
+                    # 일치시키고, 영상 복구 뒤 차선을 다시 확인합니다.
+                    lane_controller.reset_tracking()
+                    traffic_controller.reset_transient_tracking()
                 # 빨간불로 정지한 상태에서는 영상이 끊겨도 다시 움직이지 않습니다.
                 if (
                     traffic_result["action"] == "STOP"
@@ -165,6 +171,14 @@ def main():
                     f"lane={lane_result['status']} "
                     f"light={traffic_result['stable_color']} "
                     f"action={traffic_result['action']} "
+                    f"confidence={lane_result.get('confidence', 0.0):.2f} "
+                    f"error={lane_result.get('center_error', 0.0):.1f} "
+                    f"heading={lane_result.get('heading_error', 0.0):.1f} "
+                    f"curvature={lane_result.get('curvature', 0.0):.1f} "
+                    f"guard={lane_result.get('guard', 0.0):.1f} "
+                    f"safety={lane_result.get('lateral_safety', 0.0):.1f} "
+                    f"single={lane_result.get('single_lane_side')}:"
+                    f"{lane_result.get('single_lane_frames', 0)} "
                     f"speed={command['speed']} "
                     f"steer={command['steering']} "
                     f"fps={fps:.1f}"

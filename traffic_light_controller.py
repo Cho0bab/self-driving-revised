@@ -1,6 +1,9 @@
-"""YOLO 없이 빨간불과 초록불을 인식하고 주행 명령으로 변환합니다."""
+"""햇빛 오검출을 억제한 빨강·초록 신호등 인식기입니다.
 
-from collections import Counter, deque
+한 프레임의 색만 누적하지 않습니다. 같은 위치와 비슷한 크기의 원형 불빛이
+여러 프레임 연속으로 확인될 때만 정지 또는 출발 상태를 바꿉니다.
+"""
+
 import math
 
 import cv2
@@ -9,13 +12,16 @@ import numpy as np
 import config as cfg
 
 
+# 일반 색 검출은 매우 좁은 실제 빨강·초록 범위만 사용합니다.
 HUE_BANDS = {
-    "RED": [(0, 8), (170, 179)],
-    "GREEN": [(75, 95)],
+    "RED": [(0, 6), (173, 179)],
+    "GREEN": [(50, 100)],
 }
 
+# 과노출된 LED의 흰 중심 주변도 주황·노랑을 빨강으로 인정하지 않습니다.
+# 기존 RED 0~35 범위가 햇빛을 빨간불로 세던 직접적인 원인이었습니다.
 HALO_BANDS = {
-    "RED": [(0, 35), (160, 179)],
+    "RED": [(0, 6), (173, 179)],
     "GREEN": [(50, 100)],
 }
 
@@ -28,12 +34,17 @@ def _in_hue_bands(hue, bands):
 
 
 class TrafficLightController:
-    """여러 프레임의 신호등 결과를 안정적인 정지·출발 명령으로 변환합니다."""
+    """검출 위치까지 확인한 뒤 안정적인 신호 명령으로 변환합니다."""
 
     def __init__(self):
-        self.history = deque(maxlen=cfg.TRAFFIC_VOTE_WINDOW)
         self.stable_color = None
         self.last_info = None
+        self.track_color = None
+        self.track_center = None
+        self.track_radius = None
+        self.track_hits = 0
+        self.track_misses = 0
+        self.clear_frames = 0
 
     @staticmethod
     def _shape(contour):
@@ -47,14 +58,78 @@ class TrafficLightController:
             "center": (int(center_x), int(center_y)),
             "radius": max(1, int(radius)),
             "area": area,
-            "circularity": (
-                4.0 * math.pi * area / (perimeter * perimeter)
-            ),
+            "circularity": 4.0 * math.pi * area / (perimeter * perimeter),
             "fill_ratio": area / (math.pi * radius * radius),
             "solidity": cv2.contourArea(contour) / area,
         }
 
+    @staticmethod
+    def _local_contrast(value, center, radius):
+        """불빛과 그 바깥 하우징의 밝기 차이 및 어두운 픽셀 비율을 구합니다."""
+        light_mask = np.zeros(value.shape, dtype=np.uint8)
+        outer_mask = np.zeros(value.shape, dtype=np.uint8)
+        cv2.circle(light_mask, center, max(2, int(radius * 1.6)), 255, -1)
+        cv2.circle(outer_mask, center, max(3, int(radius * 2.8)), 255, -1)
+        cv2.circle(outer_mask, center, max(2, int(radius * 1.8)), 0, -1)
+
+        light_values = value[light_mask > 0]
+        outer_values = value[outer_mask > 0]
+        if light_values.size < 10 or outer_values.size < 12:
+            return None
+        light_value = float(np.percentile(light_values, 75))
+        outer_value = float(np.median(outer_values))
+        dark_fraction = float(np.mean(outer_values <= 120))
+
+        center_x, center_y = center
+        inner = max(2, int(radius * 1.35))
+        outer = max(inner + 1, int(radius * 2.7))
+        side_ranges = (
+            (center_y - outer, center_y - inner,
+             center_x - outer, center_x + outer),
+            (center_y + inner, center_y + outer,
+             center_x - outer, center_x + outer),
+            (center_y - outer, center_y + outer,
+             center_x - outer, center_x - inner),
+            (center_y - outer, center_y + outer,
+             center_x + inner, center_x + outer),
+        )
+        side_dark_fractions = []
+        for y1, y2, x1, x2 in side_ranges:
+            patch = value[
+                max(0, y1):min(value.shape[0], y2),
+                max(0, x1):min(value.shape[1], x2),
+            ]
+            fraction = (
+                float(np.mean(patch <= 120)) if patch.size else 0.0
+            )
+            side_dark_fractions.append(fraction)
+        dark_sides = sum(
+            fraction >= cfg.TRAFFIC_HOUSING_SIDE_DARK_FRACTION
+            for fraction in side_dark_fractions
+        )
+        return {
+            "local_contrast": light_value - outer_value,
+            "outer_dark_fraction": dark_fraction,
+            "light_value": light_value,
+            "outer_value": outer_value,
+            "housing_dark_sides": dark_sides,
+            "side_dark_fractions": side_dark_fractions,
+        }
+
+    @staticmethod
+    def _has_light_context(stats):
+        if stats is None:
+            return False
+        return (
+            stats["local_contrast"] >= cfg.TRAFFIC_LOCAL_CONTRAST
+            and stats["outer_dark_fraction"]
+            >= cfg.TRAFFIC_OUTER_DARK_FRACTION
+            and stats["housing_dark_sides"]
+            >= cfg.TRAFFIC_HOUSING_MIN_DARK_SIDES
+        )
+
     def _detect_glow(self, hsv, frame_area):
+        """하얗게 과노출된 LED 중심과 바로 둘레의 실제 색을 함께 검사합니다."""
         hue, saturation, value = cv2.split(hsv)
         core = ((value >= 245) & (saturation <= 60)).astype(np.uint8) * 255
         core = cv2.morphologyEx(
@@ -76,12 +151,17 @@ class TrafficLightController:
             blob = self._shape(contour)
             if blob is None:
                 continue
-            if blob["area"] < frame_area * cfg.TRAFFIC_MIN_AREA_RATIO:
+            if not (
+                frame_area * cfg.TRAFFIC_MIN_AREA_RATIO
+                <= blob["area"]
+                <= frame_area * cfg.TRAFFIC_MAX_AREA_RATIO
+            ):
                 continue
             if (
                 blob["circularity"] < 0.60
                 or blob["fill_ratio"] < 0.60
-                or blob["radius"] > min(hue.shape) * 0.20
+                or blob["radius"]
+                > min(hue.shape) * cfg.TRAFFIC_MAX_RADIUS_RATIO
             ):
                 continue
 
@@ -92,34 +172,46 @@ class TrafficLightController:
             cv2.circle(ring_mask, center, int(radius * 1.1), 0, -1)
             ring = (
                 (ring_mask > 0)
-                & (saturation >= 100)
+                & (saturation >= cfg.TRAFFIC_S_MIN)
                 & (value >= 120)
             )
             votes = {
-                color: int(
-                    (_in_hue_bands(hue, bands) & ring).sum()
-                )
+                color: int((_in_hue_bands(hue, bands) & ring).sum())
                 for color, bands in HALO_BANDS.items()
             }
             total = votes["RED"] + votes["GREEN"]
             if total < 30:
                 continue
             color = "RED" if votes["RED"] >= votes["GREEN"] else "GREEN"
-            if votes[color] / total < 0.60:
+            dominance = votes[color] / total
+            if dominance < 0.65:
                 continue
             ring_area = math.pi * radius * radius * (1.7 ** 2 - 1.1 ** 2)
-            if votes[color] / max(1.0, ring_area) < 0.30:
+            density = votes[color] / max(1.0, ring_area)
+            if density < 0.30:
                 continue
 
+            stats = self._local_contrast(value, center, radius)
+            if not self._has_light_context(stats):
+                continue
+            blob.update(stats)
             blob.update({
                 "color": color,
                 "passed": True,
                 "mode": "glow",
+                "votes": votes,
+                "score": (
+                    dominance * 2.0
+                    + density * 2.0
+                    + min(stats["local_contrast"], 100.0) / 100.0
+                    + blob["circularity"]
+                ),
             })
             found.append(blob)
         return found
 
     def _detect_color_bands(self, hsv, frame_area):
+        """과노출되지 않은 실제 색 원형 불빛을 상대 밝기로 검사합니다."""
         hue, saturation, value = cv2.split(hsv)
         frame_max = float(np.percentile(value, 99.9))
         found = []
@@ -136,9 +228,7 @@ class TrafficLightController:
                 reference * cfg.TRAFFIC_BRIGHT_RATIO,
                 cfg.TRAFFIC_V_FLOOR,
             )
-            mask = (
-                (candidate & (value >= threshold)).astype(np.uint8) * 255
-            )
+            mask = (candidate & (value >= threshold)).astype(np.uint8) * 255
             mask = cv2.morphologyEx(
                 mask,
                 cv2.MORPH_OPEN,
@@ -156,7 +246,16 @@ class TrafficLightController:
                 blob = self._shape(contour)
                 if blob is None:
                     continue
-                if blob["area"] < frame_area * cfg.TRAFFIC_MIN_AREA_RATIO:
+                if not (
+                    frame_area * cfg.TRAFFIC_MIN_AREA_RATIO
+                    <= blob["area"]
+                    <= frame_area * cfg.TRAFFIC_MAX_AREA_RATIO
+                ):
+                    continue
+                if (
+                    blob["radius"]
+                    > min(hue.shape) * cfg.TRAFFIC_MAX_RADIUS_RATIO
+                ):
                     continue
                 if (
                     blob["circularity"] <= cfg.TRAFFIC_CIRCULARITY
@@ -172,12 +271,25 @@ class TrafficLightController:
                     max(0, center_x - half):center_x + half,
                 ]
                 patch_value = float(patch.mean()) if patch.size else 0.0
-                if patch_value < 0.75 * frame_max:
+                if patch_value < 0.78 * frame_max:
                     continue
+                stats = self._local_contrast(
+                    value, blob["center"], blob["radius"]
+                )
+                if not self._has_light_context(stats):
+                    continue
+                blob.update(stats)
                 blob.update({
                     "color": color,
                     "passed": True,
                     "mode": "band",
+                    "patch_value": patch_value,
+                    "score": (
+                        blob["circularity"]
+                        + blob["fill_ratio"]
+                        + min(stats["local_contrast"], 100.0) / 100.0
+                        + patch_value / 255.0
+                    ),
                 })
                 found.append(blob)
         return found
@@ -187,23 +299,88 @@ class TrafficLightController:
         hsv = cv2.cvtColor(frame[:roi_height, :], cv2.COLOR_BGR2HSV)
         frame_area = frame.shape[0] * frame.shape[1]
 
+        # 두 방식을 모두 계산합니다. 약한 glow 후보가 진짜 색 검출을 막지 않습니다.
         found = self._detect_glow(hsv, frame_area)
+        found.extend(self._detect_color_bands(hsv, frame_area))
         if not found:
-            found = self._detect_color_bands(hsv, frame_area)
-        if not found:
-            return None, {
-                "roi_height": roi_height,
-                "blobs": [],
-            }
+            return None, {"roi_height": roi_height, "blobs": []}
 
-        red = [blob for blob in found if blob["color"] == "RED"]
-        candidates = red if red else found
-        best = max(candidates, key=lambda blob: blob["area"])
+        best = max(found, key=lambda blob: blob["score"])
         return best["color"], {
             "roi_height": roi_height,
             "blobs": found,
             "best": best,
         }
+
+    def _same_track(self, color, blob):
+        if (
+            color != self.track_color
+            or self.track_center is None
+            or self.track_radius is None
+        ):
+            return False
+        radius_ratio = blob["radius"] / max(1.0, self.track_radius)
+        if not (
+            cfg.TRAFFIC_TRACK_RADIUS_MIN_RATIO
+            <= radius_ratio
+            <= cfg.TRAFFIC_TRACK_RADIUS_MAX_RATIO
+        ):
+            return False
+        distance = math.hypot(
+            blob["center"][0] - self.track_center[0],
+            blob["center"][1] - self.track_center[1],
+        )
+        limit = max(
+            cfg.TRAFFIC_TRACK_MIN_DISTANCE,
+            cfg.TRAFFIC_TRACK_DISTANCE_RATIO
+            * max(blob["radius"], self.track_radius),
+        )
+        return distance <= limit
+
+    def _start_track(self, color, blob):
+        self.track_color = color
+        self.track_center = tuple(float(value) for value in blob["center"])
+        self.track_radius = float(blob["radius"])
+        self.track_hits = 1
+        self.track_misses = 0
+
+    def reset_transient_tracking(self):
+        """카메라 공백 전후의 불빛이 연속 검출로 합쳐지지 않게 합니다."""
+        self.track_color = None
+        self.track_center = None
+        self.track_radius = None
+        self.track_hits = 0
+        self.track_misses = 0
+        self.clear_frames = 0
+
+    def _choose_tracking_blob(self, blobs):
+        """점수 1등보다 현재 위치 추적과 신호 전환 후보를 우선합니다."""
+        if not blobs:
+            return None
+
+        # 빨강 정지 중에는 초록 후보를 따로 연속 확인해야 정지를 해제할 수
+        # 있습니다. 반대로 초록 주행 중에는 빨강 후보를 먼저 검증합니다.
+        switch_color = None
+        if self.stable_color == "RED":
+            switch_color = "GREEN"
+        elif self.stable_color == "GREEN":
+            switch_color = "RED"
+        if switch_color is not None:
+            switch_candidates = [
+                blob for blob in blobs if blob["color"] == switch_color
+            ]
+            if switch_candidates:
+                return max(
+                    switch_candidates, key=lambda blob: blob["score"]
+                )
+
+        matching = [
+            blob for blob in blobs
+            if self._same_track(blob["color"], blob)
+        ]
+        if matching:
+            return max(matching, key=lambda blob: blob["score"])
+        return max(blobs, key=lambda blob: blob["score"])
 
     def update(self, frame):
         if not cfg.TRAFFIC_LIGHT_ENABLED:
@@ -212,26 +389,56 @@ class TrafficLightController:
                 "stable_color": None,
                 "action": "NONE",
                 "info": {"roi_height": 0, "blobs": []},
+                "track_hits": 0,
             }
 
         raw_color, info = self._raw_detect(frame)
         self.last_info = info
-        self.history.append(raw_color)
-        counts = Counter(
-            color for color in self.history if color is not None
-        )
-        red_confirmed = counts["RED"] >= cfg.TRAFFIC_VOTE_COUNT
-        green_confirmed = counts["GREEN"] >= cfg.TRAFFIC_VOTE_COUNT
+        best = self._choose_tracking_blob(info.get("blobs", []))
+        if best is not None:
+            raw_color = best["color"]
+            info["best"] = best
+        else:
+            raw_color = None
 
-        if red_confirmed:
-            self.stable_color = "RED"
-        elif green_confirmed:
-            self.stable_color = "GREEN"
-        elif not counts and not (
-            cfg.RED_LATCH_UNTIL_GREEN
-            and self.stable_color == "RED"
-        ):
-            self.stable_color = None
+        if raw_color is not None and best is not None:
+            self.clear_frames = 0
+            if self._same_track(raw_color, best):
+                alpha = 0.70
+                self.track_center = (
+                    alpha * self.track_center[0]
+                    + (1.0 - alpha) * best["center"][0],
+                    alpha * self.track_center[1]
+                    + (1.0 - alpha) * best["center"][1],
+                )
+                self.track_radius = (
+                    alpha * self.track_radius
+                    + (1.0 - alpha) * best["radius"]
+                )
+                self.track_hits += 1
+                self.track_misses = 0
+            else:
+                self._start_track(raw_color, best)
+
+            if self.track_hits >= cfg.TRAFFIC_CONFIRM_FRAMES:
+                self.stable_color = self.track_color
+        else:
+            self.clear_frames += 1
+            self.track_misses += 1
+            if self.track_misses > cfg.TRAFFIC_TRACK_MAX_MISSES:
+                self.track_color = None
+                self.track_center = None
+                self.track_radius = None
+                self.track_hits = 0
+
+            if self.stable_color == "GREEN":
+                if self.clear_frames >= cfg.TRAFFIC_GREEN_CLEAR_FRAMES:
+                    self.stable_color = None
+            elif not (
+                cfg.RED_LATCH_UNTIL_GREEN
+                and self.stable_color == "RED"
+            ):
+                self.stable_color = None
 
         if self.stable_color == "RED":
             action = "STOP"
@@ -244,6 +451,7 @@ class TrafficLightController:
             "stable_color": self.stable_color,
             "action": action,
             "info": info,
+            "track_hits": self.track_hits,
         }
 
     @staticmethod
@@ -258,31 +466,28 @@ class TrafficLightController:
                 (255, 255, 0),
                 1,
             )
+        best = info.get("best")
         for blob in info.get("blobs", []):
-            color = (
-                (0, 0, 255)
-                if blob["color"] == "RED"
-                else (0, 255, 0)
-            )
-            cv2.circle(
-                frame,
-                blob["center"],
-                blob["radius"],
-                color,
-                3,
-            )
+            color = (0, 0, 255) if blob["color"] == "RED" else (0, 255, 0)
+            thickness = 3 if blob is best else 1
+            cv2.circle(frame, blob["center"], blob["radius"], color, thickness)
+
         action_color = (
             (0, 0, 255)
             if result["action"] == "STOP"
             else (0, 200, 0)
         )
         raw = result["raw_color"] or "NONE"
+        stable = result["stable_color"] or "NONE"
         cv2.putText(
             frame,
-            f"LIGHT:{raw} ACTION:{result['action']}",
+            (
+                f"LIGHT:{raw} STABLE:{stable} "
+                f"HITS:{result.get('track_hits', 0)} ACTION:{result['action']}"
+            ),
             (8, 58),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.65,
+            0.56,
             action_color,
             2,
         )
