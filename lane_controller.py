@@ -847,8 +847,8 @@ class LaneController:
         forward = self._forward_value(y, height)
         return float(np.polyval(self.path_coefficients, forward))
 
-    def _calculate_control(self, height, width, measurements):
-        """가까운 위치 오차와 먼 경로의 진행 방향으로 조향값을 구합니다."""
+    def _calculate_control(self, height, width, measurements, status):
+        """가까운 경계 안전거리와 전방 preview 경로로 조향값을 구합니다."""
         path_x = np.asarray([
             self._path_x(y_ratio, height)
             for y_ratio in cfg.CONTROL_Y_RATIOS
@@ -860,46 +860,201 @@ class LaneController:
         heading_error = float(
             (path_x[2] - path_x[0]) * cfg.REFERENCE_WIDTH / width
         )
+        preview_x = self._path_x(cfg.PREVIEW_Y_RATIO, height)
+        preview_error = float(clamp(
+            (preview_x - near_target) * cfg.REFERENCE_WIDTH / width,
+            -cfg.PREVIEW_ERROR_LIMIT,
+            cfg.PREVIEW_ERROR_LIMIT,
+        ))
         signed_curvature = float(
             (path_x[2] - 2.0 * path_x[1] + path_x[0])
             * cfg.REFERENCE_WIDTH / width
         )
+        far_direction = float(
+            (path_x[2] - preview_x) * cfg.REFERENCE_WIDTH / width
+        )
+
+        if status == "TRACKING":
+            preview_weight = cfg.PREVIEW_TRACKING_WEIGHT
+        elif status in ("SINGLE_LEFT", "SINGLE_RIGHT"):
+            preview_weight = 0.0
+            if len(measurements) >= cfg.PREVIEW_SINGLE_MIN_POINTS:
+                forward_values = [
+                    item["forward"] for item in measurements
+                ]
+                coverage = max(forward_values) - min(forward_values)
+                preview_forward = self._forward_value(
+                    height * cfg.PREVIEW_Y_RATIO, height
+                )
+                preview_observed = (
+                    min(forward_values) - 0.03
+                    <= preview_forward
+                    <= max(forward_values) + 0.03
+                )
+                if (
+                    coverage >= cfg.PREVIEW_SINGLE_MIN_COVERAGE
+                    and preview_observed
+                ):
+                    ramp = min(
+                        1.0,
+                        self.single_lane_frames
+                        / max(1.0, cfg.PREVIEW_SINGLE_RAMP_FRAMES),
+                    )
+                    preview_weight = (
+                        cfg.PREVIEW_SINGLE_WEIGHT * ramp
+                    )
+        else:
+            # MEMORY에서는 오래된 먼 경로로 계속 꺾지 않습니다.
+            preview_weight = 0.0
 
         target_y = height * cfg.CONTROL_Y_RATIOS[0]
+        maximum_y_gap = (
+            height * cfg.BOUNDARY_GUARD_MAX_Y_GAP_RATIO
+        )
         right_values = [
             item for item in measurements if item["right"] is not None
         ]
+        left_values = [
+            item for item in measurements if item["left"] is not None
+        ]
+        if status == "MEMORY":
+            # 경로 검사에서 탈락한 현재 프레임의 경계점으로 강제 조향하지
+            # 않고, 아래의 중립 복귀 동작만 사용합니다.
+            right_values = []
+            left_values = []
+        elif status == "SINGLE_LEFT" and not right_values:
+            # 왼쪽 선만 보일 때 학습 폭으로 오른쪽 경계를 추정합니다.
+            # 추정 경계는 soft 보정에만 사용하고 강제 조향에는 쓰지 않습니다.
+            right_values = [
+                {
+                    **item,
+                    "right": item["left"] + item["lane_width"],
+                    "inferred_boundary": True,
+                }
+                for item in left_values
+            ]
+        elif status == "SINGLE_RIGHT" and not left_values:
+            # 오른쪽 선만 보일 때도 왼쪽 안전여유를 대칭으로 계산합니다.
+            left_values = [
+                {
+                    **item,
+                    "left": item["right"] - item["lane_width"],
+                    "inferred_boundary": True,
+                }
+                for item in right_values
+            ]
+
+        right_item = None
         if right_values:
-            near_item = min(
+            candidate = min(
                 right_values,
                 key=lambda item: abs(item["y"] - target_y),
             )
-            near_right = near_item["right"]
+            if abs(candidate["y"] - target_y) <= maximum_y_gap:
+                right_item = candidate
+
+        left_item = None
+        if left_values:
+            candidate = min(
+                left_values,
+                key=lambda item: abs(item["y"] - target_y),
+            )
+            if abs(candidate["y"] - target_y) <= maximum_y_gap:
+                left_item = candidate
+
+        near_right = None
+        right_guard = 0.0
+        right_hard = False
+        if right_item is not None:
+            right_inferred = bool(
+                right_item.get("inferred_boundary", False)
+            )
+            near_right = right_item["right"]
             right_clearance = near_right - near_target
-            safe_clearance = max(
-                near_item["lane_width"]
+            right_soft = max(
+                right_item["lane_width"]
                 * cfg.RIGHT_SAFE_CLEARANCE_RATIO,
                 scale_x(cfg.RIGHT_SAFE_CLEARANCE_MIN, width),
             )
-            shortage = max(
+            right_hard_limit = max(
+                right_item["lane_width"]
+                * cfg.BOUNDARY_HARD_CLEARANCE_RATIO,
+                scale_x(cfg.BOUNDARY_HARD_CLEARANCE_MIN, width),
+            )
+            right_shortage = max(
                 0.0,
-                safe_clearance - right_clearance,
+                right_soft - right_clearance,
             ) * cfg.REFERENCE_WIDTH / width
-            guard = clamp(
-                (shortage - cfg.RIGHT_GUARD_DEADBAND)
+            right_guard = clamp(
+                (right_shortage - cfg.RIGHT_GUARD_DEADBAND)
                 * cfg.RIGHT_GUARD_GAIN,
                 0.0,
                 cfg.RIGHT_GUARD_MAX,
             )
-        else:
-            near_right = None
-            guard = 0.0
+            if right_inferred:
+                right_guard *= cfg.INFERRED_BOUNDARY_GUARD_SCALE
+            right_hard = (
+                not right_inferred
+                and right_clearance <= right_hard_limit
+            )
+            if right_guard > 0.0 and preview_error > near_error:
+                boundary_scale = clamp(
+                    (right_clearance - right_hard_limit)
+                    / max(1.0, right_soft - right_hard_limit),
+                    0.0,
+                    1.0,
+                )
+                preview_weight *= boundary_scale
+
+        left_guard = 0.0
+        left_hard = False
+        if left_item is not None:
+            left_inferred = bool(
+                left_item.get("inferred_boundary", False)
+            )
+            left_clearance = near_target - left_item["left"]
+            left_soft = max(
+                left_item["lane_width"]
+                * cfg.RIGHT_SAFE_CLEARANCE_RATIO,
+                scale_x(cfg.RIGHT_SAFE_CLEARANCE_MIN, width),
+            )
+            left_hard_limit = max(
+                left_item["lane_width"]
+                * cfg.BOUNDARY_HARD_CLEARANCE_RATIO,
+                scale_x(cfg.BOUNDARY_HARD_CLEARANCE_MIN, width),
+            )
+            left_shortage = max(
+                0.0,
+                left_soft - left_clearance,
+            ) * cfg.REFERENCE_WIDTH / width
+            left_guard = clamp(
+                (left_shortage - cfg.RIGHT_GUARD_DEADBAND)
+                * cfg.RIGHT_GUARD_GAIN,
+                0.0,
+                cfg.RIGHT_GUARD_MAX,
+            )
+            if left_inferred:
+                left_guard *= cfg.INFERRED_BOUNDARY_GUARD_SCALE
+            left_hard = (
+                not left_inferred
+                and left_clearance <= left_hard_limit
+            )
+            if left_guard > 0.0 and preview_error < near_error:
+                boundary_scale = clamp(
+                    (left_clearance - left_hard_limit)
+                    / max(1.0, left_soft - left_hard_limit),
+                    0.0,
+                    1.0,
+                )
+                preview_weight *= boundary_scale
 
         # 좌·우 S자를 같은 법칙으로 제어합니다. 오른쪽 곡선에만 반대 보정을
         # 더하면 방향 전환이 늦어지므로 별도 곡선 편향은 사용하지 않습니다.
         curve_margin = 0.0
-        if right_values:
-            safety_lane_width = near_item["lane_width"]
+        if right_item is not None:
+            safety_lane_width = right_item["lane_width"]
+        elif left_item is not None:
+            safety_lane_width = left_item["lane_width"]
         elif self.width_coefficients is not None:
             safety_lane_width = float(np.polyval(
                 self.width_coefficients,
@@ -924,15 +1079,26 @@ class LaneController:
 
         raw_error = (
             near_error
-            + heading_error * cfg.HEADING_CONTROL_GAIN
+            + preview_weight * (preview_error - near_error)
+            + far_direction * cfg.HEADING_CONTROL_GAIN
             + signed_curvature * cfg.SIGNED_CURVATURE_GAIN
             + lateral_safety
-            - guard
+        )
+        corridor_error = left_guard - right_guard
+        corridor_steer = clamp(
+            corridor_error * cfg.BOUNDARY_STEER_GAIN,
+            -cfg.BOUNDARY_STEER_MAX,
+            cfg.BOUNDARY_STEER_MAX,
+        )
+        hard_boundary = (
+            1 if right_hard and not left_hard
+            else -1 if left_hard and not right_hard
+            else 0
         )
         curvature = abs(signed_curvature)
         control_errors = np.asarray([
             near_error,
-            heading_error,
+            preview_error,
             signed_curvature,
         ])
         return (
@@ -941,10 +1107,16 @@ class LaneController:
             curvature,
             path_x,
             control_errors,
-            guard,
+            right_guard,
+            left_guard,
             curve_margin,
             near_right,
             lateral_safety,
+            preview_error,
+            preview_x,
+            preview_weight,
+            corridor_steer,
+            hard_boundary,
         )
 
     def update(self, frame):
@@ -1038,10 +1210,18 @@ class LaneController:
                 control_x,
                 control_errors,
                 guard,
+                left_guard,
                 curve_margin,
                 near_right,
                 lateral_safety,
-            ) = self._calculate_control(height, width, measurements)
+                preview_error,
+                preview_x,
+                preview_weight,
+                corridor_steer,
+                hard_boundary,
+            ) = self._calculate_control(
+                height, width, measurements, status
+            )
             self.filtered_error = (
                 cfg.ERROR_FILTER * self.filtered_error
                 + (1.0 - cfg.ERROR_FILTER) * raw_error
@@ -1061,6 +1241,7 @@ class LaneController:
                 cfg.STEER_CENTER
                 - self.filtered_error * cfg.STEER_KP
                 - self.filtered_derivative * cfg.STEER_KD
+                - corridor_steer
             )
             if status == "MEMORY":
                 neutral_target = (
@@ -1072,11 +1253,26 @@ class LaneController:
                     target_steer = max(target_steer, neutral_target)
                 elif self.previous_steer > cfg.STEER_CENTER:
                     target_steer = min(target_steer, neutral_target)
+            if hard_boundary == 1:
+                target_steer = max(
+                    target_steer,
+                    cfg.STEER_CENTER + cfg.BOUNDARY_HARD_STEER_OFFSET,
+                )
+            elif hard_boundary == -1:
+                target_steer = min(
+                    target_steer,
+                    cfg.STEER_CENTER - cfg.BOUNDARY_HARD_STEER_OFFSET,
+                )
             target_steer = clamp(
                 target_steer, cfg.STEER_RIGHT, cfg.STEER_LEFT
             )
             # FPS가 달라져도 같은 물리 속도로 조향하도록 시간 기준으로 제한합니다.
-            maximum_step = cfg.STEER_RATE_PER_SECOND * delta_time
+            steer_rate = (
+                cfg.BOUNDARY_HARD_STEER_RATE
+                if hard_boundary != 0
+                else cfg.STEER_RATE_PER_SECOND
+            )
+            maximum_step = steer_rate * delta_time
             self.steer_float = clamp(
                 target_steer,
                 self.previous_steer - maximum_step,
@@ -1116,9 +1312,15 @@ class LaneController:
             control_x = np.asarray([], dtype=np.float64)
             control_errors = np.asarray([], dtype=np.float64)
             guard = 0.0
+            left_guard = 0.0
             curve_margin = 0.0
             near_right = None
             lateral_safety = 0.0
+            preview_error = 0.0
+            preview_x = None
+            preview_weight = 0.0
+            corridor_steer = 0.0
+            hard_boundary = 0
             steering = self.previous_steer
             # 최초 차선 확인 전 또는 메모리 허용시간 이후에는 출발하지 않습니다.
             speed = 0
@@ -1142,9 +1344,15 @@ class LaneController:
             "heading_error": heading_error,
             "curvature": curvature,
             "guard": guard,
+            "left_guard": left_guard,
             "curve_margin": curve_margin,
             "near_right": near_right,
             "lateral_safety": lateral_safety,
+            "preview_error": preview_error,
+            "preview_x": preview_x,
+            "preview_weight": preview_weight,
+            "corridor_steer": corridor_steer,
+            "hard_boundary": hard_boundary,
             "single_lane_side": self.single_lane_side,
             "single_lane_frames": self.single_lane_frames,
             "width_model_age": self.width_model_age,
@@ -1238,4 +1446,16 @@ class LaneController:
                         (0, 255, 0),
                         2,
                     )
+            preview_x = result.get("preview_x")
+            if preview_x is not None:
+                cv2.circle(
+                    roi,
+                    (
+                        int(round(preview_x)),
+                        int(round(height * cfg.PREVIEW_Y_RATIO)),
+                    ),
+                    7,
+                    (255, 255, 0),
+                    2,
+                )
         return frame

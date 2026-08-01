@@ -52,6 +52,8 @@ def resolve_drive_command(lane_result, traffic_result):
     if traffic_result["action"] == "STOP":
         speed = 0
         reason = "RED_LIGHT"
+    elif speed <= 0:
+        reason = f"LANE_{lane_result['status']}"
 
     return {
         "speed": speed,
@@ -80,13 +82,30 @@ def draw_status(frame, lane_result, traffic_result, command, fps):
     cv2.putText(
         frame,
         (
-            f"SPD:{command['speed']} STR:{command['steering']} "
+            f"SPD:{command['speed']} "
+            f"OUT:{command.get('sent_speed', command['speed'])} "
+            f"STR:{command['steering']} "
             f"MODE:{command['reason']} FPS:{fps:.1f}"
         ),
         (8, 86),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.55,
         (255, 255, 255),
+        2,
+    )
+    cv2.putText(
+        frame,
+        (
+            f"PERR:{lane_result.get('preview_error', 0.0):.0f} "
+            f"PW:{lane_result.get('preview_weight', 0.0):.2f} "
+            f"RG:{lane_result.get('guard', 0.0):.0f} "
+            f"LG:{lane_result.get('left_guard', 0.0):.0f} "
+            f"H:{lane_result.get('hard_boundary', 0)}"
+        ),
+        (8, 112),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.48,
+        (255, 255, 0),
         2,
     )
     if cfg.SHOW_DEBUG:
@@ -125,6 +144,10 @@ def main():
                     # 일치시키고, 영상 복구 뒤 차선을 다시 확인합니다.
                     lane_controller.reset_tracking()
                     traffic_controller.reset_transient_tracking()
+                    print(
+                        "STOP_REASON=CAMERA_FRAME_LOST "
+                        f"misses={frame_lost_count}"
+                    )
                 # 빨간불로 정지한 상태에서는 영상이 끊겨도 다시 움직이지 않습니다.
                 if (
                     traffic_result["action"] == "STOP"
@@ -149,7 +172,9 @@ def main():
                 lane_result,
                 traffic_result,
             )
-            hardware.drive(command["speed"], command["steering"])
+            command["sent_speed"] = hardware.drive(
+                command["speed"], command["steering"]
+            )
 
             fps = frame_count / max(
                 time.monotonic() - start_time,
@@ -174,12 +199,18 @@ def main():
                     f"confidence={lane_result.get('confidence', 0.0):.2f} "
                     f"error={lane_result.get('center_error', 0.0):.1f} "
                     f"heading={lane_result.get('heading_error', 0.0):.1f} "
+                    f"preview={lane_result.get('preview_error', 0.0):.1f} "
+                    f"pweight={lane_result.get('preview_weight', 0.0):.2f} "
                     f"curvature={lane_result.get('curvature', 0.0):.1f} "
                     f"guard={lane_result.get('guard', 0.0):.1f} "
+                    f"left_guard={lane_result.get('left_guard', 0.0):.1f} "
+                    f"corridor={lane_result.get('corridor_steer', 0.0):.1f} "
+                    f"hard={lane_result.get('hard_boundary', 0)} "
                     f"safety={lane_result.get('lateral_safety', 0.0):.1f} "
                     f"single={lane_result.get('single_lane_side')}:"
                     f"{lane_result.get('single_lane_frames', 0)} "
                     f"speed={command['speed']} "
+                    f"output={command.get('sent_speed', command['speed'])} "
                     f"steer={command['steering']} "
                     f"fps={fps:.1f}"
                 )

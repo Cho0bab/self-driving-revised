@@ -1,5 +1,7 @@
 """카메라와 아두이노의 연결 및 통신을 담당합니다."""
 
+import time
+
 import cv2
 import Function_Library as fl
 
@@ -17,6 +19,9 @@ class HardwareController:
             cam0port=cfg.CAMERA_PORT,
             capnum=1,
         )
+        self.last_requested_speed = 0
+        self.last_sent_speed = 0
+        self.boost_until = 0.0
         self._configure_camera()
 
     def _configure_camera(self):
@@ -40,13 +45,30 @@ class HardwareController:
 
     def drive(self, speed, steering):
         """전진 속도와 조향값을 아두이노로 전송합니다."""
-        command = f"1,{int(speed)},{int(steering)}\n"
+        requested_speed = max(0, int(speed))
+        now = time.monotonic()
+        if requested_speed <= 0:
+            self.boost_until = 0.0
+        elif self.last_requested_speed <= 0:
+            self.boost_until = now + cfg.DRIVE_START_BOOST_SECONDS
+
+        sent_speed = requested_speed
+        if requested_speed > 0 and now < self.boost_until:
+            sent_speed = max(sent_speed, cfg.DRIVE_START_BOOST_SPEED)
+
+        command = f"1,{sent_speed},{int(steering)}\n"
         self.serial.write(command.encode("utf-8"))
+        self.last_requested_speed = requested_speed
+        self.last_sent_speed = sent_speed
+        return sent_speed
 
     def stop(self):
         """모터를 정지하고 조향을 중앙으로 돌립니다."""
         command = f"0,0,{cfg.STEER_CENTER}\n"
         self.serial.write(command.encode("utf-8"))
+        self.last_requested_speed = 0
+        self.last_sent_speed = 0
+        self.boost_until = 0.0
 
     @staticmethod
     def close():
